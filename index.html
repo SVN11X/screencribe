@@ -11,7 +11,7 @@
     />
     <title>Screencribe · Tu estudio de grabación</title>
     <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="./assets/styles.css?v=native-1" />
+    <link rel="stylesheet" href="./assets/styles.css?v=native-2" />
   </head>
   <body>
     <a class="skip-link" href="#main">Saltar al contenido</a>
@@ -137,6 +137,26 @@
         ><span class="workflow-line"></span
         ><span id="exportStep" class="workflow-step"><b>03</b> Descarga</span>
       </div>
+
+      <section
+        id="recoveryBanner"
+        class="recovery-banner panel hidden"
+        role="region"
+        aria-labelledby="recoveryTitle"
+      >
+        <div class="recovery-header">
+          <div class="recovery-icon" aria-hidden="true">
+            <svg class="icon"><use href="#i-shield" /></svg>
+          </div>
+          <div class="recovery-copy">
+            <h2 id="recoveryTitle">Grabación disponible para recuperar</h2>
+            <p id="recoverySubtitle">
+              Los fragmentos se guardaron en este navegador mientras grababas.
+            </p>
+          </div>
+        </div>
+        <div id="recoveryList" class="recovery-list"></div>
+      </section>
 
       <section class="studio-grid" aria-label="Estudio de grabación">
         <article class="panel setup-card">
@@ -485,8 +505,8 @@
           <p class="conversion-privacy">
             <svg class="icon"><use href="#i-shield" /></svg>
             <span
-              >Tu grabación permanece en tu equipo. Descárgala antes de cerrar o
-              recargar.</span
+              >Tu grabación se respalda localmente mientras grabas para
+              recuperarla si se cierra o apaga el equipo.</span
             >
           </p>
         </div>
@@ -532,6 +552,6 @@
         >Código abierto <span aria-hidden="true">↗</span></a
       >
     </footer>
-    <script type="module" src="./src/main.js?v=native-1"></script>
+    <script type="module" src="./src/main.js?v=native-2"></script>
   </body>
 </html>

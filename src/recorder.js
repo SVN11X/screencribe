@@ -1,13 +1,15 @@
-import { outputSize } from './video-layout.js?v=native-1';
+import { outputSize } from './video-layout.js?v=native-2';
 import {
   AUDIO_MIME_CANDIDATES,
   extensionForMime,
   recordedBlob,
   startNativeRecorder,
   videoMimeCandidates,
-} from './recording-formats.js?v=native-1';
+} from './recording-formats.js?v=native-2';
+import { createSessionId } from './recording-store.js?v=native-2';
 
 export class ScreenRecorder extends EventTarget {
+  #store = null;
   #mediaRecorder = null;
   #audioRecorder = null;
   #displayStream = null;
@@ -17,7 +19,6 @@ export class ScreenRecorder extends EventTarget {
   #worker = null;
   #processorTrack = null;
   #outputTrack = null;
-  #chunks = [];
   #startedAt = 0;
   #stoppedAt = 0;
   #pausedAt = 0;
@@ -25,6 +26,13 @@ export class ScreenRecorder extends EventTarget {
   #starting = false;
   #stopping = false;
   #lastHasAudio = false;
+  #releaseSessionLock = null;
+  #interruptedReason = '';
+
+  constructor({ store = null } = {}) {
+    super();
+    this.#store = store;
+  }
 
   get state() {
     return this.#mediaRecorder?.state ?? 'inactive';
@@ -123,9 +131,78 @@ export class ScreenRecorder extends EventTarget {
             (Number(frameRate) / 30),
         ),
         audioBitsPerSecond: 192_000,
+        // Force periodic keyframes so fragmented MP4 flushes playable chunks
+        // to IndexedDB every ~2 s instead of buffering until stop().
+        videoKeyFrameIntervalDuration: 2000,
       };
-      this.#chunks = [];
       this.#lastHasAudio = this.#mixedStream.getAudioTracks().length > 0;
+      this.#interruptedReason = '';
+      const sessionId = createSessionId();
+      const canPersist = Boolean(this.#store?.isSupported);
+      let persisting = canPersist;
+      let sessionCreated = false;
+      let persistenceWarned = false;
+      let writeQueue = Promise.resolve();
+      let videoSeq = 0;
+      let audioSeq = 0;
+      const persistedCount = { video: 0, audio: 0 };
+      const videoFallbackChunks = [];
+      const audioFallbackChunks = [];
+      const enqueueChunk = (kind, chunk, mimeType) => {
+        if (!canPersist) {
+          (kind === 'video' ? videoFallbackChunks : audioFallbackChunks).push(
+            chunk,
+          );
+          return;
+        }
+        const seq = kind === 'video' ? videoSeq++ : audioSeq++;
+        writeQueue = writeQueue.then(async () => {
+          if (!persisting) {
+            (kind === 'video' ? videoFallbackChunks : audioFallbackChunks).push(
+              chunk,
+            );
+            return;
+          }
+          const result = await this.#store.appendChunk(
+            sessionId,
+            kind,
+            seq,
+            chunk,
+            {
+              durationMs: this.elapsedMs,
+              mimeType,
+            },
+          );
+          if (result.ok) {
+            persistedCount[kind] += 1;
+            const videoBytes = result.session?.videoBytes || 0;
+            const audioBytes = result.session?.audioBytes || 0;
+            this.dispatchEvent(
+              new CustomEvent('backup', {
+                detail: {
+                  sessionId,
+                  bytes: videoBytes + audioBytes,
+                  videoBytes,
+                  audioBytes,
+                  videoChunks: result.session?.videoChunks || 0,
+                  audioChunks: result.session?.audioChunks || 0,
+                },
+              }),
+            );
+            return;
+          }
+          persisting = false;
+          (kind === 'video' ? videoFallbackChunks : audioFallbackChunks).push(
+            chunk,
+          );
+          if (!persistenceWarned) {
+            persistenceWarned = true;
+            this.#warn(
+              'No se pudo guardar el respaldo en disco (espacio o permisos). La grabación continúa en memoria.',
+            );
+          }
+        });
+      };
       let audioStopped = Promise.resolve(null);
       let resolveStopped;
       let rejectStopped;
@@ -144,7 +221,8 @@ export class ScreenRecorder extends EventTarget {
         videoMimeCandidates(this.#lastHasAudio),
         {
           dataavailable: (event) => {
-            if (event.data?.size) this.#chunks.push(event.data);
+            if (event.data?.size)
+              enqueueChunk('video', event.data, event.target.mimeType);
           },
           error: (event) => {
             recordingError =
@@ -157,10 +235,61 @@ export class ScreenRecorder extends EventTarget {
             this.#freezeClock();
             if (this.#audioRecorder?.state !== 'inactive')
               this.#audioRecorder?.stop();
-            const blob = recordedBlob(event.target, this.#chunks);
-            this.#chunks = [];
             // Preserve both final chunks before releasing the shared audio tracks.
-            const audio = await audioStopped;
+            const audioStopInfo = await audioStopped;
+            await writeQueue;
+            let stored = null;
+            if (
+              canPersist &&
+              (persistedCount.video > 0 || persistedCount.audio > 0)
+            ) {
+              stored = await this.#store.readSessionChunks(sessionId);
+            }
+            const videoChunks = [
+              ...(stored?.videoChunks || []),
+              ...videoFallbackChunks,
+            ];
+            const audioChunks = [
+              ...(stored?.audioChunks || []),
+              ...audioFallbackChunks,
+            ];
+            videoFallbackChunks.length = 0;
+            audioFallbackChunks.length = 0;
+            const blob = recordedBlob(event.target, videoChunks);
+            let audio = null;
+            if (audioStopInfo) {
+              const audioBlob = recordedBlob(
+                { mimeType: audioStopInfo.mimeType },
+                audioChunks,
+              );
+              if (!audioBlob.size) {
+                this.#warn(
+                  'No se pudo guardar el audio separado. Descarga el video.',
+                );
+              } else {
+                audio = {
+                  blob: audioBlob,
+                  extension: extensionForMime(audioBlob.type),
+                };
+              }
+            }
+            let persistedSessionId = null;
+            if (canPersist && sessionCreated) {
+              if (persisting && blob.size > 0) {
+                await this.#store.markCompleted(sessionId, {
+                  durationMs: this.elapsedMs,
+                  videoMimeType: blob.type,
+                  audioMimeType: audio?.blob.type || '',
+                  hasAudio: this.#lastHasAudio,
+                  interruptedReason: this.#interruptedReason,
+                });
+                persistedSessionId = sessionId;
+              } else {
+                await this.#store.deleteSession(sessionId);
+              }
+            }
+            this.#releaseSessionLock?.();
+            this.#releaseSessionLock = null;
             this.#cleanupTracks();
             this.#stopping = false;
             if (!blob.size)
@@ -178,13 +307,28 @@ export class ScreenRecorder extends EventTarget {
                 durationMs: this.elapsedMs,
                 hasAudio: this.#lastHasAudio,
                 audio,
+                sessionId: persistedSessionId,
+                interruptedReason: this.#interruptedReason,
               });
           },
         },
       );
       this.#mediaRecorder = mediaRecorder;
+      if (canPersist) {
+        this.#releaseSessionLock = this.#store.acquireSessionLock(sessionId);
+        this.#store.requestPersistence();
+        writeQueue = writeQueue.then(async () => {
+          const created = await this.#store.createSession({
+            id: sessionId,
+            videoMimeType: mediaRecorder.mimeType,
+            hasAudio: this.#lastHasAudio,
+          });
+          if (created) sessionCreated = true;
+          else persisting = false;
+        });
+      }
       if (saveAudioSeparately && this.#lastHasAudio)
-        audioStopped = this.#startAudioRecording(warnings);
+        audioStopped = this.#startAudioRecording(warnings, enqueueChunk);
       if (!mediaRecorder.mimeType.toLowerCase().startsWith('video/mp4'))
         warnings.push(
           'Esta captura se guardará en el formato nativo del navegador. Si es WebM, se descargará como WebM. Para obtener MP4 directo, usa un navegador y equipo que admitan ese formato.',
@@ -197,6 +341,8 @@ export class ScreenRecorder extends EventTarget {
       );
       return {
         stopped,
+        sessionId: canPersist ? sessionId : null,
+        backupEnabled: canPersist,
         stream: this.#mixedStream,
         stabilized,
         dimensions,
@@ -206,6 +352,8 @@ export class ScreenRecorder extends EventTarget {
         surface: displayTrack.getSettings().displaySurface || surface,
       };
     } catch (error) {
+      this.#releaseSessionLock?.();
+      this.#releaseSessionLock = null;
       this.#cleanupTracks();
       throw error;
     } finally {
@@ -229,8 +377,9 @@ export class ScreenRecorder extends EventTarget {
   #freezeClock() {
     if (!this.#stoppedAt) this.#stoppedAt = this.#pausedAt || performance.now();
   }
-  stop() {
+  stop(reason = '') {
     if (this.state === 'inactive' || this.#stopping) return;
+    if (reason) this.#interruptedReason = reason;
     this.#freezeClock();
     this.#stopping = true;
     this.#mediaRecorder.stop();
@@ -239,8 +388,7 @@ export class ScreenRecorder extends EventTarget {
     // Cleanup after BOTH MediaRecorders emit their final chunks and stop events.
   }
 
-  #startAudioRecording(warnings) {
-    const chunks = [];
+  #startAudioRecording(warnings, enqueueChunk) {
     let finish;
     const stopped = new Promise((resolve) => {
       finish = resolve;
@@ -252,24 +400,15 @@ export class ScreenRecorder extends EventTarget {
         AUDIO_MIME_CANDIDATES,
         {
           dataavailable: (event) => {
-            if (event.data?.size) chunks.push(event.data);
+            if (event.data?.size)
+              enqueueChunk('audio', event.data, event.target.mimeType);
           },
           error: () =>
             this.#warn(
               'El navegador interrumpió el audio separado. El video sigue disponible con el audio que pudo grabarse.',
             ),
           stop: (event) => {
-            const blob = recordedBlob(event.target, chunks);
-            chunks.length = 0;
-            if (!blob.size)
-              this.#warn(
-                'No se pudo guardar el audio separado. Descarga el video.',
-              );
-            finish(
-              blob.size
-                ? { blob, extension: extensionForMime(blob.type) }
-                : null,
-            );
+            finish({ mimeType: event.target.mimeType || '' });
           },
         },
       );
@@ -301,7 +440,7 @@ export class ScreenRecorder extends EventTarget {
       this.#outputTrack = new MediaStreamTrackGenerator({ kind: 'video' });
       this.#outputTrack.contentHint = 'detail';
       const worker = new Worker(
-        new URL('./capture-worker.js?v=native-1', import.meta.url),
+        new URL('./capture-worker.js?v=native-2', import.meta.url),
         {
           type: 'module',
         },

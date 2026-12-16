@@ -385,6 +385,107 @@ async function download(page, id, file) {
       'PASS stopping shared source retains video audio even with separate audio disabled',
     );
 
+    // Abrupt tab closure mid-recording: IndexedDB chunks must remain recoverable.
+    const crashed = await newPage();
+    await crashed.locator('#quality').selectOption('720');
+    await start(crashed);
+    await crashed.waitForFunction(
+      () =>
+        /Respaldo \d/.test(
+          document.getElementById('captureMeta').textContent,
+        ),
+      { timeout: 15_000 },
+    );
+    await delay(500);
+    await crashed.close({ runBeforeUnload: false });
+
+    const recovered = await newPage();
+    await recovered.waitForFunction(
+      () =>
+        !document.getElementById('recoveryBanner').classList.contains('hidden'),
+    );
+    await recovered.locator('[data-action="recover"]').first().click();
+    await recovered.waitForFunction(
+      () => !document.getElementById('downloadOriginal').disabled,
+    );
+    assert.equal(await recovered.locator('#downloadAudio').isDisabled(), false);
+    const recoveredExt = (
+      await recovered.locator('#videoFormat').textContent()
+    ).toLowerCase();
+    const recoveredVideoPath = path.join(qa, `recovered.${recoveredExt}`);
+    await download(recovered, '#downloadOriginal', recoveredVideoPath);
+    const recoveredProbe = probe(recoveredVideoPath);
+    assert.ok(
+      recoveredProbe.streams.some((stream) => stream.codec_type === 'video'),
+    );
+    assert.ok(
+      recoveredProbe.streams.some((stream) => stream.codec_type === 'audio'),
+    );
+    const recoveredAudioExt = (
+      await recovered.locator('#audioFormat').textContent()
+    ).toLowerCase();
+    const recoveredAudioPath = path.join(
+      qa,
+      `recovered-audio.${recoveredAudioExt}`,
+    );
+    await download(recovered, '#downloadAudio', recoveredAudioPath);
+    assert.ok(
+      probe(recoveredAudioPath).streams.some(
+        (stream) => stream.codec_type === 'audio',
+      ),
+    );
+    await delay(300);
+    await recovered.reload();
+    await delay(300);
+    assert.equal(await recovered.locator('#recoveryBanner').isVisible(), false);
+    console.log(
+      'PASS abrupt closure recovers playable video + audio from IndexedDB and cleans up after download',
+    );
+
+    // Critical battery drop while recording stops and preserves the recording.
+    const lowBattery = await newPage();
+    await lowBattery.evaluate(() => {
+      const manager = new EventTarget();
+      manager.level = 0.4;
+      manager.charging = false;
+      window.mockBattery = manager;
+      navigator.getBattery = async () => manager;
+    });
+    await lowBattery.locator('#saveAudioSeparately').uncheck();
+    await lowBattery.locator('#quality').selectOption('720');
+    await start(lowBattery);
+    await delay(1300);
+    await lowBattery.evaluate(() => {
+      window.mockBattery.level = 0.11;
+      window.mockBattery.dispatchEvent(new Event('levelchange'));
+    });
+    await lowBattery.waitForFunction(() =>
+      document.getElementById('noticeBox').textContent.includes('Batería baja'),
+    );
+    await lowBattery.evaluate(() => {
+      window.mockBattery.level = 0.04;
+      window.mockBattery.dispatchEvent(new Event('levelchange'));
+    });
+    await lowBattery.waitForFunction(
+      () => !document.getElementById('downloadOriginal').disabled,
+    );
+    assert.match(
+      await lowBattery.locator('#noticeBox').textContent(),
+      /Batería crítica/,
+    );
+    const batteryExt = (
+      await lowBattery.locator('#videoFormat').textContent()
+    ).toLowerCase();
+    const batteryPath = path.join(qa, `low-battery.${batteryExt}`);
+    await download(lowBattery, '#downloadOriginal', batteryPath);
+    assert.ok(
+      probe(batteryPath).streams.some((stream) => stream.codec_type === 'video'),
+    );
+    await delay(300);
+    console.log(
+      'PASS low-battery warning and critical auto-stop preserve recording',
+    );
+
     const mp3 = path.join(qa, 'uploaded.mp3');
     execFileSync('ffmpeg', [
       '-y',

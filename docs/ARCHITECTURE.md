@@ -10,7 +10,9 @@ Frontend estático sin dependencias de terceros ni backend.
 4. Web Audio mezcla micrófono y audio compartido con margen de ganancia.
 5. `src/recording-formats.js` prioriza MP4 nativo. Para video con audio intenta H.264/AAC, H.264/Opus y MP4 elegido por el navegador. Si no funciona, intenta WebM y finalmente la elección nativa. Comprueba `isTypeSupported` y maneja fallos síncronos de construcción/inicio.
 6. Un `MediaRecorder` graba el video. Si se activó audio separado, otro `MediaRecorder` graba las mismas pistas de audio mientras transcurre la captura. Pausa, reanudación y parada se coordinan.
-7. La finalización espera los fragmentos finales de ambos recorders antes de liberar las pistas, el worker y el contexto de audio. La extensión se deduce del MIME real de los fragmentos; no se simula MP4 cambiando el nombre de un WebM.
+7. `src/recording-store.js` guarda cada fragmento emitido (~1 s) en `IndexedDB` (`screencribe-recovery`) mediante transacciones atómicas y protege la sesión activa con Web Locks (`navigator.locks`) para no interferir con otras pestañas. Si el equipo se apaga o la pestaña se cierra sin descargar, al volver a abrir la página se ofrece recuperar o descartar la grabación. Al descargar los archivos (o descartarlos), los fragmentos se eliminan del almacenamiento local.
+8. `src/battery-guard.js` vigila `navigator.getBattery()` cuando el navegador lo expone: avisa con batería baja (≤ 12 %) y detiene y respalda automáticamente la grabación si llega a nivel crítico (≤ 5 %) sin cargador.
+9. La finalización espera los fragmentos finales de ambos recorders y el vaciado de la cola de escritura antes de liberar las pistas, el worker y el contexto de audio. La extensión se deduce del MIME real de los fragmentos; no se simula MP4 cambiando el nombre de un WebM.
 
 ## Descarga
 
@@ -22,7 +24,7 @@ Se retiraron `src/local-converter.js`, `src/conversion-plan.js` y `assets/vendor
 
 ## Límites
 
-La grabación se codifica en tiempo real. Los fragmentos y resultados se mantienen en memoria; no se impone un máximo fijo de duración o tamaño ni se garantiza capacidad ilimitada. MP4 nativo puede ser fragmentado y usar codecs distintos de H.264/AAC. No se repara ni remultiplexa después de grabar.
+La grabación se codifica en tiempo real y los fragmentos se persisten en `IndexedDB` mientras dura la captura; si el almacenamiento del navegador falla o se llena, la captura continúa en memoria con un aviso. No se impone un máximo fijo de duración o tamaño ni se garantiza capacidad ilimitada. MP4 nativo puede ser fragmentado y usar codecs distintos de H.264/AAC. No se repara ni remultiplexa después de grabar.
 
 ## Referencias primarias
 

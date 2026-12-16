@@ -2,17 +2,23 @@ import {
   downloadBlob,
   formatBytes,
   formatClock,
-} from './exporters.js?v=native-1';
+} from './exporters.js?v=native-2';
 import {
   extensionForMime,
   supportedVideoMime,
-} from './recording-formats.js?v=native-1';
-import { ScreenRecorder } from './recorder.js?v=native-1';
+} from './recording-formats.js?v=native-2';
+import { ScreenRecorder } from './recorder.js?v=native-2';
+import { RecordingStore } from './recording-store.js?v=native-2';
+import { createBatteryGuard } from './battery-guard.js?v=native-2';
 
 const elements = Object.fromEntries(
   [
     'converterBadge',
     'themeToggle',
+    'recoveryBanner',
+    'recoveryTitle',
+    'recoverySubtitle',
+    'recoveryList',
     'recordTab',
     'uploadTab',
     'recordPanel',
@@ -62,7 +68,8 @@ const elements = Object.fromEntries(
     'exportStep',
   ].map((id) => [id, document.getElementById(id)]),
 );
-const recorder = new ScreenRecorder();
+const recordingStore = new RecordingStore();
+const recorder = new ScreenRecorder({ store: recordingStore });
 const captureSupported = Boolean(
   navigator.mediaDevices?.getDisplayMedia && globalThis.MediaRecorder,
 );
@@ -71,6 +78,7 @@ const MEDIA_EXTENSIONS =
 const AUDIO_EXTENSIONS = /\.(m4a|mp3|wav|oga|aac|flac|opus)$/i;
 let selectedFile = null;
 let selectedAudioFile = null;
+let selectedSessionId = null;
 let unsavedRecording = false;
 let unsavedAudio = false;
 let previewUrl = '';
@@ -79,6 +87,10 @@ let recording = false;
 let preparing = false;
 let finishing = false;
 let notices = [];
+let liveCaptureMetaBase = '';
+let batteryGuard = null;
+let recoverableSessions = [];
+let recoveringSessionId = '';
 
 function hide(element, value = true) {
   element.classList.toggle('hidden', value);
@@ -221,6 +233,178 @@ function revokePreview() {
   if (previewUrl) URL.revokeObjectURL(previewUrl);
   previewUrl = '';
 }
+function formatSessionDate(timestamp) {
+  if (!Number.isFinite(timestamp)) return 'Reciente';
+  try {
+    return new Intl.DateTimeFormat('es', {
+      dateStyle: 'short',
+      timeStyle: 'short',
+    }).format(new Date(timestamp));
+  } catch {
+    return new Date(timestamp).toLocaleString();
+  }
+}
+function renderRecoveryBanner() {
+  if (!elements.recoveryBanner || !elements.recoveryList) return;
+  const locked = recording || preparing || finishing;
+  if (!recoverableSessions.length || locked) {
+    hide(elements.recoveryBanner, true);
+    return;
+  }
+  const count = recoverableSessions.length;
+  const first = recoverableSessions[0];
+  elements.recoveryTitle.textContent =
+    count === 1
+      ? first.status === 'recording'
+        ? 'Grabación interrumpida disponible para recuperar'
+        : first.interruptedReason === 'low-battery'
+          ? 'Grabación detenida por batería baja lista para descargar'
+          : 'Tienes una grabación sin descargar'
+      : `${count} grabaciones guardadas en respaldo local`;
+  elements.recoverySubtitle.textContent =
+    'Los fragmentos se guardaron en este navegador mientras grababas. Recupéralos para revisarlos y descargarlos.';
+  const items = recoverableSessions.map((session) => {
+    const row = document.createElement('div');
+    row.className = 'recovery-item';
+
+    const info = document.createElement('div');
+    info.className = 'recovery-item-info';
+
+    const title = document.createElement('strong');
+    title.textContent =
+      session.status === 'recording'
+        ? 'Grabación interrumpida'
+        : session.interruptedReason === 'low-battery'
+          ? 'Detenida por batería baja'
+          : 'Grabación sin descargar';
+
+    const meta = document.createElement('span');
+    const format = session.videoMimeType
+      ? extensionForMime(session.videoMimeType).toUpperCase()
+      : session.audioMimeType
+        ? extensionForMime(session.audioMimeType).toUpperCase()
+        : 'MEDIA';
+    const totalBytes = (session.videoBytes || 0) + (session.audioBytes || 0);
+    const parts = [
+      formatSessionDate(session.updatedAt || session.createdAt),
+      formatClock(session.durationMs || 0),
+      formatBytes(totalBytes),
+      format,
+    ];
+    if (session.audioChunks > 0 && session.videoChunks > 0) {
+      parts.push('+ audio aparte');
+    }
+    meta.textContent = parts.join(' · ');
+    info.append(title, meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'recovery-item-actions';
+
+    const recoverBtn = document.createElement('button');
+    recoverBtn.type = 'button';
+    recoverBtn.className = 'button button-primary button-small';
+    recoverBtn.dataset.action = 'recover';
+    recoverBtn.dataset.sessionId = session.id;
+    recoverBtn.disabled = Boolean(recoveringSessionId);
+    recoverBtn.textContent =
+      recoveringSessionId === session.id ? 'Recuperando…' : 'Recuperar';
+    recoverBtn.addEventListener('click', () => recoverSession(session.id));
+
+    const discardBtn = document.createElement('button');
+    discardBtn.type = 'button';
+    discardBtn.className = 'button button-secondary button-small';
+    discardBtn.dataset.action = 'discard';
+    discardBtn.dataset.sessionId = session.id;
+    discardBtn.disabled = Boolean(recoveringSessionId);
+    discardBtn.textContent = 'Descartar';
+    discardBtn.addEventListener('click', () => discardSession(session.id));
+
+    actions.append(recoverBtn, discardBtn);
+    row.append(info, actions);
+    return row;
+  });
+  elements.recoveryList.replaceChildren(...items);
+  hide(elements.recoveryBanner, false);
+}
+async function refreshRecoverableSessions() {
+  recoverableSessions = await recordingStore.listRecoverableSessions({
+    excludeSessionId: selectedSessionId || '',
+  });
+  renderRecoveryBanner();
+}
+async function recoverSession(sessionId) {
+  if (recording || preparing || finishing || recoveringSessionId) return;
+  recoveringSessionId = sessionId;
+  renderRecoveryBanner();
+  clearError();
+  try {
+    const recovered = await recordingStore.readSession(sessionId);
+    if (!recovered || (!recovered.videoBlob && !recovered.audioBlob)) {
+      await recordingStore.deleteSession(sessionId);
+      showError(
+        'No se encontraron fragmentos válidos en el respaldo local para esta grabación.',
+      );
+      return;
+    }
+    const { session, videoBlob, audioBlob } = recovered;
+    const timestamp = new Date(session.createdAt || Date.now())
+      .toISOString()
+      .replace(/[:.]/g, '-');
+    const prefix =
+      session.status === 'recording' ? 'screencribe-recuperada' : 'screencribe';
+    const primaryBlob = videoBlob || audioBlob;
+    const primaryExt = extensionForMime(
+      primaryBlob.type ||
+        (videoBlob ? session.videoMimeType : session.audioMimeType),
+    );
+    const primaryFile = new File(
+      [primaryBlob],
+      `${prefix}-${timestamp}.${primaryExt}`,
+      { type: primaryBlob.type },
+    );
+    const separateAudioFile =
+      videoBlob && audioBlob
+        ? new File(
+            [audioBlob],
+            `${prefix}-${timestamp}-audio.${extensionForMime(
+              audioBlob.type || session.audioMimeType,
+            )}`,
+            { type: audioBlob.type },
+          )
+        : null;
+    clearNotices();
+    setSelectedFile(primaryFile, {
+      durationMs: session.durationMs || null,
+      fromRecording: videoBlob
+        ? !session.videoDownloaded
+        : !session.audioDownloaded,
+      audioFile: separateAudioFile,
+      audioNeedsSaving: Boolean(separateAudioFile && !session.audioDownloaded),
+      sessionId,
+    });
+    if (session.status === 'recording') {
+      addNotice(
+        'Grabación recuperada del respaldo local tras un cierre o corte de energía. Descárgala para guardarla en tu equipo.',
+      );
+    } else if (session.interruptedReason === 'low-battery') {
+      addNotice(
+        'Grabación detenida automáticamente por batería baja. Ya puedes revisarla y descargarla.',
+      );
+    } else {
+      addNotice(
+        'Grabación recuperada del respaldo local. Descárgala para guardarla en tu equipo.',
+      );
+    }
+  } finally {
+    recoveringSessionId = '';
+    await refreshRecoverableSessions();
+  }
+}
+async function discardSession(sessionId) {
+  if (recording || preparing || finishing || recoveringSessionId) return;
+  await recordingStore.deleteSession(sessionId);
+  await refreshRecoverableSessions();
+}
 function setSelectedFile(
   file,
   {
@@ -228,11 +412,13 @@ function setSelectedFile(
     fromRecording = false,
     audioFile = null,
     audioNeedsSaving = fromRecording,
+    sessionId = null,
   } = {},
 ) {
   revokePreview();
   selectedFile = file;
   selectedAudioFile = audioFile;
+  selectedSessionId = file ? sessionId : null;
   unsavedRecording = Boolean(file && fromRecording);
   unsavedAudio = Boolean(audioFile && audioNeedsSaving);
   clearError();
@@ -297,6 +483,7 @@ function acceptFile(file) {
     );
   setMode('upload');
   setSelectedFile(file);
+  refreshRecoverableSessions();
   addNotice(
     'Los archivos cargados conservan su formato. Esta versión no convierte WebM a MP4 ni extrae MP3.',
   );
@@ -310,6 +497,7 @@ async function beginRecording() {
   clearError();
   clearNotices();
   preparing = true;
+  renderRecoveryBanner();
   updateUi();
   try {
     const session = await recorder.start({
@@ -341,11 +529,14 @@ async function beginRecording() {
         session.surface
       ] || 'Captura';
     const format = extensionForMime(session.mimeType).toUpperCase();
-    elements.captureMeta.textContent = `${surface} · ${
+    liveCaptureMetaBase = `${surface} · ${
       session.stabilized
         ? `${session.dimensions.width} × ${session.dimensions.height}`
         : 'Captura directa'
     } · ${format}`;
+    elements.captureMeta.textContent = session.backupEnabled
+      ? `${liveCaptureMetaBase} · Respaldo local`
+      : liveCaptureMetaBase;
     badge(elements.recordingStatus, 'recording', 'Grabando');
     elements.timerDot.className = 'timer-dot recording';
     elements.pauseRecording.textContent = 'Pausar';
@@ -354,10 +545,31 @@ async function beginRecording() {
     timerHandle = setInterval(() => {
       elements.recordingTimer.textContent = formatClock(recorder.elapsedMs);
     }, 250);
+    batteryGuard?.stop();
+    batteryGuard = createBatteryGuard({
+      onLow: ({ percent, critical }) => {
+        addNotice(
+          critical
+            ? `Batería crítica (${percent} %). Conecta el cargador; tu grabación se está respaldando en disco cada segundo.`
+            : `Batería baja (${percent} %). Conecta el cargador; tu grabación se está respaldando en disco cada segundo.`,
+        );
+      },
+      onCritical: ({ percent }) => {
+        if (!recording || finishing) return;
+        finishing = true;
+        badge(elements.recordingStatus, 'warning', 'Guardando por batería…');
+        updateUi();
+        addNotice(
+          `Batería crítica (${percent} %). Se detuvo y respaldó la grabación automáticamente para evitar pérdidas.`,
+        );
+        recorder.stop('low-battery');
+      },
+    });
+    batteryGuard.start();
     session.warnings.forEach(addNotice);
     updateUi();
     session.stopped
-      .then(({ blob, extension, durationMs, hasAudio, audio }) => {
+      .then(({ blob, extension, durationMs, hasAudio, audio, sessionId }) => {
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
         recording = false;
         finishing = false;
@@ -375,6 +587,7 @@ async function beginRecording() {
                   { type: audio.blob.type },
                 )
               : null,
+            sessionId,
           },
         );
         if (!hasAudio)
@@ -390,20 +603,29 @@ async function beginRecording() {
           fromRecording: unsavedRecording,
           audioFile: selectedAudioFile,
           audioNeedsSaving: unsavedAudio,
+          sessionId: selectedSessionId,
         });
         showError(error.message || 'No se pudo completar la grabación.');
       })
       .finally(() => {
+        batteryGuard?.stop();
+        batteryGuard = null;
+        liveCaptureMetaBase = '';
         recording = false;
         finishing = false;
         stopTimer();
         elements.timerDot.className = 'timer-dot';
         hide(elements.pausedOverlay);
         updateUi();
+        refreshRecoverableSessions();
       });
   } catch (error) {
+    batteryGuard?.stop();
+    batteryGuard = null;
+    liveCaptureMetaBase = '';
     preparing = false;
     updateUi();
+    renderRecoveryBanner();
     showError(
       error.name === 'NotAllowedError'
         ? 'La captura fue cancelada o no tiene permiso. Pulsa Iniciar grabación para volver a intentarlo.'
@@ -500,19 +722,41 @@ for (const name of ['dragover', 'drop'])
     if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
   });
 elements.clearSource.addEventListener('click', () => {
+  const sessionToDelete = selectedSessionId;
   clearNotices();
   setSelectedFile(null);
+  if (sessionToDelete) {
+    recordingStore.deleteSession(sessionToDelete).then(refreshRecoverableSessions);
+  }
 });
 elements.downloadOriginal.addEventListener('click', () => {
   if (selectedFile) {
     downloadBlob(selectedFile.name, selectedFile);
     unsavedRecording = false;
+    const sessionId = selectedSessionId;
+    if (sessionId) {
+      const kind =
+        isAudioFile(selectedFile) && !selectedAudioFile ? 'audio' : 'video';
+      recordingStore.markDownloaded(sessionId, kind).then(({ deleted }) => {
+        if (deleted && selectedSessionId === sessionId) {
+          selectedSessionId = null;
+        }
+      });
+    }
   }
 });
 elements.downloadAudio.addEventListener('click', () => {
   if (selectedAudioFile) {
     downloadBlob(selectedAudioFile.name, selectedAudioFile);
     unsavedAudio = false;
+    const sessionId = selectedSessionId;
+    if (sessionId) {
+      recordingStore.markDownloaded(sessionId, 'audio').then(({ deleted }) => {
+        if (deleted && selectedSessionId === sessionId) {
+          selectedSessionId = null;
+        }
+      });
+    }
   }
 });
 for (const checkbox of [elements.includeMic, elements.includeSystemAudio])
@@ -526,6 +770,11 @@ elements.expandPreview.addEventListener('click', async () => {
   }
 });
 recorder.addEventListener('warning', (event) => addNotice(event.detail));
+recorder.addEventListener('backup', (event) => {
+  if (recording && liveCaptureMetaBase && event.detail.videoBytes > 4096) {
+    elements.captureMeta.textContent = `${liveCaptureMetaBase} · Respaldo ${formatBytes(event.detail.bytes)}`;
+  }
+});
 window.addEventListener('beforeunload', (event) => {
   if (recording || preparing || finishing || unsavedRecording || unsavedAudio) {
     event.preventDefault();
@@ -533,6 +782,7 @@ window.addEventListener('beforeunload', (event) => {
   }
 });
 window.addEventListener('pagehide', () => {
+  batteryGuard?.stop();
   if (recorder.state !== 'inactive') recorder.stop();
   stopTimer();
   revokePreview();
@@ -549,3 +799,4 @@ elements.uploadLimit.textContent =
   'Sin tope fijo de tamaño. Sujeto a memoria disponible.';
 badge(elements.converterBadge, 'success', 'Grabación nativa · Gratis');
 updateUi();
+refreshRecoverableSessions();
