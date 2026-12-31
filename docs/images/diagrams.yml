@@ -1,0 +1,23 @@
+# The content of each image. The style and the icons live in SVN11X/standards. Never edit an SVG by hand.
+# From a clone of standards: python scripts/diagrams.py build --folder ../screencribe/docs/images
+
+diagrams:
+  capture-studio:
+    format: capture
+    file: studio
+    date: 2026-12-30
+    title: {es: "¿Qué ves al abrir la página?", en: "What do you see when you open it?"}
+    alt:
+      es: "La página de Screencribe con las opciones para grabar una pestaña, una ventana o la pantalla, y la vista previa."
+      en: "The Screencribe page, in Spanish, with the options to record a tab, a window or the screen, and the preview."
+
+  how-it-works:
+    format: steps
+    title: {es: "¿Qué pasa con tu grabación?", en: "What happens to your recording?"}
+    alt:
+      es: "El navegador graba lo que eliges, guarda una copia temporal en tu equipo y tú descargas el archivo."
+      en: "The browser records what you choose, keeps a temporary copy on your computer and you download the file."
+    cards:
+      - {role: work, icon: video, es: ["Graba", "tu navegador"], en: ["Records", "your browser"]}
+      - {role: neutral, icon: database, es: ["Respaldo", "en tu equipo"], en: ["Backup", "on your computer"]}
+      - {role: ok, icon: download, es: ["Descarga", "MP4 o WebM"], en: ["Download", "MP4 or WebM"]}
